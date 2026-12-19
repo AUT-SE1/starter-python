@@ -150,7 +150,16 @@ Execution Time: 0.367 ms
 
 ### فرضیه‌ی فاز دوم (`RATE=200` — پیش از Profiling و تغییر کد)
 
-- (در Commit بعدی تکمیل می‌شود)
+- **فکر می‌کنیم زمان کجا می‌رود:** در نرخ `200 req/s`، سه Worker همگام Gunicorn (`--workers 3`) به سقف ظرفیت خود می‌رسند چون هر درخواست `POST /api/v1/risk-assessments` حدود `13–15 ms` زمان Wall-clock و چندین رفت‌وبرگشت SQL و عملیات نوشتن همگام داخل پایگاه‌داده (`INSERT`ها و `506` صفحه buffer hit در `daily_velocity_for_account()`) صرف می‌کند؛ مجموع این رفت‌وبرگشت‌ها سقف نظری `3 * (1000 / 14.2) ≈ 211 req/s` می‌سازد که نزدیک به میانه Throughput ثبت‌شده (`192.1 req/s`) است.
+- **چرا (چه چیزی در کد یا داده این را نشان می‌دهد):**
+  1. در `s4_rsk/assessments/views.py`، برای هر درخواست تازه ابتدا یک `SELECT` روی `AssessmentCreateRequest` بیرون از تراکنش اجرا می‌شود، سپس داخل تراکنش یک `INSERT ... ON CONFLICT` و در پایان یک `UPDATE` روی همان سطر انجام می‌گیرد (`3` رفت‌وبرگشت فقط برای Idempotency).
+  2. در `s4_rsk/assessments/services.py` پس از ساخت `RiskAssessment`، `DecisionReason` و `DecisionEvent`، یک `SELECT` + `prefetch_related("reasons")` اضافی روی رکوردهای تازه ساخته‌شده اجرا می‌شود.
+  3. در `s4_rsk/assessments/services.py` و `s4_rsk/rules/selectors.py` در هر درخواست `velocity_data_is_complete()` و `list_active_rules()` و در `s4_rsk/common/permissions.py` بررسی عضویت گروه `payment_service` دوباره روی PostgreSQL خوانده می‌شوند.
+  4. در `daily_velocity_for_account()` (`s4_rsk/assessments/ledger_events.py`)، هر درخواست همچنان `~100` سطر از `rsk_velocity_debit_lines` را با `100` جست‌وجوی PK در `rsk_velocity_ledger_entries` می‌خواند (`506` buffer hit در حالت گرم و یکبار گرم‌شدن اولیه که با `169.8 req/s` در اجرای ۱ همخوانی دارد).
+- **اگر درست باشد، Profile و EXPLAIN و `docker stats` چه چیزی نشان خواهند داد:**
+  - در `py-spy --idle --subprocesses`، بخش عمده‌ی زمان هر سه Worker بین اجرای ORM/سریال‌سازی Python (DRF/JWT) و انتظار کوتاه ولی مکرر روی `psycopg` برای رفت‌وبرگشت‌های SQL تقسیم خواهد شد (بدون بلوک HTTP).
+  - در `docker stats` حین بار، `s4-rsk` یا `s4-rsk-db` نزدیک به سقف `~200%` CPU خواهد بود؛ اگر CPU هر دو پایین‌تر باشد، صف ناشی از تعداد کم Workerهای همگام (`3`) است.
+  - در `pg_stat_statements` (مرتب‌شده بر اساس `total_exec_time` و `calls`)، جمع زمان `INSERT`ها، `SELECT`های اضافی (Idempotency / `rules_riskrule` / `auth_group` / `prefetch`) و `daily_velocity_for_account` بیشترین سهم را خواهند داشت.
 
 ### شواهد فاز دوم (`RATE=200`)
 
