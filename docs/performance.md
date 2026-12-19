@@ -163,7 +163,33 @@ Execution Time: 0.367 ms
 
 ### شواهد فاز دوم (`RATE=200`)
 
-- (در مرحله‌ی بعد تکمیل می‌شود)
+- **مصرف منابع حین بار (`docker stats --no-stream`):**
+  - `s4-rsk`: **`195.93%` CPU** (اشباع کامل روی سقف `cpus: "2"`)، `209.3MiB / 1GiB` RAM
+  - `s4-rsk-db`: **`90.00%` CPU** (زیر نصف ظرفیت `cpus: "2"`)، `191.5MiB / 1GiB` RAM
+- **وضعیت پایگاه‌داده (`pg_stat_activity`):** `3` اتصال `idle in transaction` (`ClientRead`)، `3` اتصال `idle` (`ClientRead`) و تنها `1` اتصال `active` — Workerهای Gunicorn بخش عمده‌ی زمان را داخل تراکنش در کد Python می‌گذرانند و منتظر پایگاه‌داده نیستند.
+- **اجرای نمونه برای جمع‌آوری شاهد (`profile-r200-tmp`، نرخ `200 req/s`، `15s` گرم‌کردن + `60s` بار):** `p50=3345.4 ms`، `p95=5739.3 ms`، `p99=6100.4 ms`، `throughput=186.4 req/s`، `errors=0.00%`، `dropped=818` (مجموع `11,933` درخواست).
+- **Flame Graph حالت Wall-clock (`py-spy record --idle --subprocesses --duration 30 --pid 1`):** `docs/perf/profile-before-r200.svg` (`14,994` نمونه، `0` خطا). یادداشت دقت: این ضبط حدود `~3.7s` پایانی بار را همپوشانی کرد (`368 + 367 + 364 = 1,099` نمونه فعال در `SyncWorker.handle` و مابقی `SyncWorker.wait`) اما توزیع در هر سه Worker کاملاً همگن بود:
+  - `daily_velocity_for_account` (`services.py:148`): `170` نمونه (`15.5%` زمان فعال) — شامل `94` نمونه (`8.6%`) انتظار `psycopg` `Connection.wait` و `~76` نمونه (`6.9%`) اجرای ORM.
+  - `APIView.dispatch:503` (JWT auth + `IsPaymentService`): `154` نمونه (`14.0%`).
+  - `RiskAssessment.objects.prefetch_related("reasons").get(...)` (`services.py:225`): **`149` نمونه (`13.6%`)** — عمدتاً سربار خالص Python ORM، بازیابی دوگانه‌ی رکوردهای تازه‌ساخته‌شده و `prefetch_related_objects`.
+  - بررسی اولیه‌ی `AssessmentCreateRequest` (`views.py:112`): `67` نمونه (`6.1%`) و `UPDATE` پایانی (`views.py:179`): `51` نمونه (`4.6%`).
+  - `velocity_data_is_complete` (`services.py:145`): `62` نمونه (`5.6%`)؛ `evaluate_rules` (`services.py:166`): `52` نمونه (`4.7%`)؛ `RiskAssessment.objects.create` (`services.py:170`): `45` نمونه (`4.1%`).
+- **`pg_stat_statements` — ده پرس‌وجوی پرهزینه (مجموع `16,500 ms` روی `11,933` درخواست ≈ `1.38 ms/req`):**
+
+| calls | total_ms | mean_ms | پرس‌وجو |
+|---|---|---|---|
+| 11933 | 10309 | 0.864 | `SELECT COUNT(DISTINCT "rsk_velocity_debit_lines"."entry_id"), SUM("amount") ...` |
+| 11933 | 1758 | 0.147 | `INSERT INTO "risk_assessments" (...)` |
+| 11933 | 795 | 0.067 | `INSERT INTO "rsk_decision_events" (...)` |
+| 11933 | 721 | 0.060 | `INSERT INTO rsk_assessment_create_requests (...)` |
+| 11933 | 662 | 0.055 | `UPDATE "rsk_assessment_create_requests" SET "response" = ...` |
+| 24392 | 571 | 0.023 | `SELECT $2 FROM ONLY "public"."risk_assessments" ... FOR KEY SHARE` |
+| 11933 | 509 | 0.043 | `SELECT "rsk_assessment_create_requests" ...` |
+| 11933 | 508 | 0.043 | `SELECT "rsk_decision_reasons" ...` |
+| 11933 | 350 | 0.029 | `SELECT "risk_assessments" ...` |
+| 11933 | 317 | 0.027 | `INSERT INTO "rsk_decision_reasons" (...)` |
+
+- **آیا فرضیه درست بود؟** **بخش عمده‌ی فرضیه تأیید شد.** گلوگاه در `RATE=200` واقعاً سقف CPU سرویس `s4-rsk` (`195.93% / 200%` ≈ `10.5 ms` زمان CPU برای هر درخواست) است؛ در حالی که PostgreSQL در `90%` کار می‌کند. با توجه به اینکه برای عبور پایدار از `200 req/s` روی ۲ هسته زمان CPU باید زیر `10.0 ms/req` بیاید، بزرگ‌ترین هزینه‌ی خالص Python بدون نیاز به Migration یا ریسک Cache، بازخوانی اضافه‌ی `RiskAssessment` + `DecisionReason` در `services.py:225` (`149` نمونه / `13.6%` و `23,866` پرس‌وجوی اضافی به مجموع `858 ms`) است. Index ترکیبی روی جداول سرعت (کاهش `10,309 ms` / `62.5%` زمان پایگاه‌داده در `daily_velocity_for_account`) به‌عنوان بهبود بعدی روی جدول ثبت می‌شود.
 
 ## ۵. بهبود (فقط یکی)
 
